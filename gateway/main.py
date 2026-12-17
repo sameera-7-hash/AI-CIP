@@ -22,10 +22,14 @@ import uuid
 from typing import Any, Optional
 
 import httpx
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from agent.graph import VLLM_BASE_URL, run_agent
+# Must run before agent.graph is imported, which reads its settings at import.
+load_dotenv()
+
+from agent.graph import VLLM_BASE_URL, describe_error, run_agent  # noqa: E402
 
 GATEWAY_HOST = os.getenv("GATEWAY_HOST", "0.0.0.0")
 GATEWAY_PORT = int(os.getenv("GATEWAY_PORT", "8080"))
@@ -52,9 +56,15 @@ class AgentTaskRequest(BaseModel):
 class AgentTaskResponse(BaseModel):
     task_id: str
     answer: Optional[str]
-    tool_context: Optional[dict[str, Any]]
-    tool_error: Optional[str]
+    domains: list[str]
+    domain_results: dict[str, dict[str, Any]]
+    domain_errors: dict[str, str]
+    platform_context: Optional[dict[str, Any]]
+    platform_error: Optional[str]
     model_error: Optional[str]
+    verifier_passed: bool
+    verifier_reasons: list[str]
+    retry_count: int
     latency_ms: float
     timings_ms: dict[str, float]
 
@@ -72,8 +82,10 @@ async def health():
         async with httpx.AsyncClient(timeout=2.0) as client:
             resp = await client.get(f"{VLLM_BASE_URL}/models")
             vllm_ok = resp.status_code == 200
+            if not vllm_ok:
+                detail = f"HTTP {resp.status_code}"
     except Exception as exc:
-        detail = str(exc)
+        detail = describe_error(exc)
 
     return {
         "gateway": "ok",
@@ -100,15 +112,10 @@ async def invoke_agent(request: AgentTaskRequest):
 
     latency_ms = round((time.perf_counter() - t0) * 1000, 2)
 
-    return AgentTaskResponse(
-        task_id=task_id,
-        answer=result.get("answer"),
-        tool_context=result.get("tool_context"),
-        tool_error=result.get("tool_error"),
-        model_error=result.get("model_error"),
-        latency_ms=latency_ms,
-        timings_ms=result.get("timings_ms", {}),
-    )
+    # Indexed rather than .get(): a field the graph no longer returns should fail
+    # loudly here, not reach callers as a null.
+    fields = AgentTaskResponse.model_fields.keys() - {"latency_ms"}
+    return AgentTaskResponse(latency_ms=latency_ms, **{f: result[f] for f in fields})
 
 
 if __name__ == "__main__":
