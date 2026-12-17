@@ -3,16 +3,15 @@
 This is the minimum viable prototype for **Team G1's CUDA-Accelerated LLM
 Inference & Agent Orchestration Platform**, scoped directly from the
 technical proposal's Phase 0 ("Proof of Concept") and Phase 1
-("Foundation & Architecture") exit criteria. It is intentionally small:
-one fake tool, one real GPU-backed model call, one gateway endpoint, one
-load simulator — enough to prove the *shape* of the full platform before
-building out the real tools in Phase 2.
+("Foundation & Architecture") exit criteria, plus the orchestration layer
+that later phases plug into. The orchestration logic is real; the four
+domain agents behind it are placeholders until the other groups' systems
+exist.
 
-**What this MVP proves:** a caller can hit a single HTTP endpoint, have a
-compiled LangGraph agent decide to call a tool, fold that tool's output
-into the prompt, get a real answer back from a GPU-served LLM (via vLLM),
-and see the whole thing hold up under concurrent load — with numbers to
-show for it, not a demo that only works once.
+**What this MVP proves:** a caller can hit a single HTTP endpoint and have
+a compiled LangGraph agent work out which domains the request touches, call
+them in parallel, fold the results into one prompt, get an answer from the
+model server, and check that the answer used what it was given.
 
 ## Architecture (this slice)
 
@@ -20,25 +19,51 @@ show for it, not a demo that only works once.
         POST /v1/agent/invoke
                |
                v
-      +-------------------+
-      |  FastAPI Gateway   |   gateway/main.py
-      +-------------------+
+      +--------------------+
+      |  FastAPI gateway   |  gateway/main.py
+      +--------------------+
                |
                v
-      +-------------------+
-      |  LangGraph agent   |   agent/graph.py
-      |  tool_node -> model_node
-      +-------------------+
-        |               |
-        v               v
-  fake_context_tool   vLLM (OpenAI-compatible /v1/chat/completions)
-  agent/tools.py        served by an actual GPU
+      +--------------------+
+      |  route             |  agent/router.py
+      +--------------------+
+               |
+               v
+      +--------------------+     in parallel, one timeout each:
+      |  dispatch          | --> vehicle, payments, code, distributed_context
+      +--------------------+     (agent/subagents/clients.py)
+               |                 platform context tool (agent/tools.py)
+               v
+      +--------------------+
+      |  synthesize        | --> vLLM /v1/chat/completions
+      +--------------------+
+               |        ^
+               v        | retry, up to MAX_VERIFIER_RETRIES
+      +--------------------+
+      |  verify            |  agent/verifier.py
+      +--------------------+
+               |
+               v
+            response
 ```
 
-`tool_node` and `model_node` are separate graph nodes (not an if/else
-script), matching the Definition of Done in Section 8 of the proposal:
-*"The response is produced by a compiled LangGraph agent that calls at
-least one tool."*
+The graph itself is in `agent/graph.py`.
+
+- **Route** matches the goal against terms for each domain. A goal that
+  matches nothing goes ahead with platform context only.
+- **Dispatch** takes as long as the slowest call, not the sum. A domain that
+  fails or times out is reported in `domain_errors` and the rest carry on.
+- **Synthesize** puts results, errors and platform context into one prompt.
+- **Verify** checks that the model answered, that the answer has substance,
+  and that it uses the results from every domain that returned some. If not,
+  the model gets one more try and is told what was wrong. If that fails too,
+  the answer is still returned, with `verifier_passed: false` and the reasons.
+
+### Connecting a real domain agent
+
+Write an `async (goal: str) -> dict` function and register it in
+`DOMAIN_CLIENTS` in `agent/subagents/clients.py`. Raise on failure and avoid
+blocking the event loop; timeouts and error reporting are handled for you.
 
 ## What's real vs. placeholder in this MVP
 
@@ -46,8 +71,9 @@ least one tool."*
 |---|---|---|
 | GPU-served LLM (vLLM) | **Real** | Needs an actual NVIDIA GPU (16GB+ VRAM recommended). This is not mocked. |
 | FastAPI gateway | **Real** | `/v1/agent/invoke` and `/health` both fully functional. |
-| LangGraph two-node graph | **Real** | Compiled graph, not a linear script; timeout/fallback on the tool node. |
-| Context tool | **Placeholder** | `agent/tools.py:fake_context_tool` returns canned data. Phase 2 replaces this with a live `nvidia-smi` read and a FAISS retrieval query. |
+| Orchestration graph | **Real** | Routing, parallel dispatch, synthesis, verification and retry. |
+| Domain agents (vehicle, payments, code, distributed context) | **Placeholder** | Canned data marked `"placeholder": true`, which shows up in the API response too. |
+| Platform context tool | **Placeholder** | `agent/tools.py:fake_context_tool` returns canned data. Phase 2 replaces this with a live `nvidia-smi` read and a FAISS retrieval query. |
 | Load simulator | **Real**, tokens/sec is **approximate** | Latency numbers (p50/p95) are real measurements. Tokens/sec is estimated from response word count; wire in vLLM's real `usage.total_tokens` for an exact figure (see `simulator/load_test.py` comment). |
 | Redis / session state | **Not included** | Out of scope for this MVP; add when multi-turn conversation state is needed. |
 | Docker Compose w/ GPU passthrough | **Included** | `docker-compose.yml`; requires the NVIDIA Container Toolkit on the host. |
@@ -106,11 +132,29 @@ cp .env.example .env
 uvicorn gateway.main:app --host 0.0.0.0 --port 8080
 ```
 
+No GPU? Use the fake model server in terminal 1 instead. It echoes the
+context it was given, so you can watch the orchestration work, but its
+latency says nothing about real inference:
+
+```bash
+pip install -r requirements-dev.txt
+python -m tests.fake_vllm --port 8000
+```
+
 Terminal 3 — smoke test:
 
 ```bash
 ./scripts/smoke_test.sh
 ```
+
+## Running the tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+No GPU needed. The tests start the fake model server themselves.
 
 ## Running the load simulator
 
@@ -141,10 +185,8 @@ Request body (matches Section 3.3's "Agent task request" contract):
 }
 ```
 
-`task_id`, `context`, and `allowed_tools` are accepted but not yet
-enforced in this MVP (there is only one tool, so "allowed_tools" has
-nothing to select between yet — wire this up when Phase 2 adds a second
-real tool).
+`task_id` is optional and is echoed back. `context` and `allowed_tools` are
+accepted but ignored for now: every domain the router picks gets called.
 
 Response:
 
@@ -152,39 +194,66 @@ Response:
 {
   "task_id": "…",
   "answer": "…",
-  "tool_context": { "source": "fake_context_tool", "...": "..." },
-  "tool_error": null,
+  "domains": ["vehicle", "payments"],
+  "domain_results": { "vehicle": { "placeholder": true, "...": "..." } },
+  "domain_errors": { "payments": "call exceeded 3s timeout" },
+  "platform_context": { "source": "fake_context_tool", "...": "..." },
+  "platform_error": null,
   "model_error": null,
-  "latency_ms": 812.4,
-  "timings_ms": { "tool_node": 51.2, "model_node": 760.9 }
+  "verifier_passed": true,
+  "verifier_reasons": [],
+  "retry_count": 0,
+  "latency_ms": 3812.4,
+  "timings_ms": { "route": 0.1, "dispatch": 3004.8, "synthesize": 806.2, "verify": 0.2 }
 }
 ```
 
+A failure in a domain, the platform tool or the model does not change the
+status code. The response is still `200`, with the cause in `domain_errors`,
+`platform_error` or `model_error`. If the model fails, `answer` is `null`.
+
+`timings_ms` adds up across retries for `synthesize` and `verify`.
+
 ### `GET /health`
 
-Reports gateway status and whether vLLM is currently reachable —
-used both by a human curling it and by Compose's own health check.
+Reports whether the gateway can currently reach vLLM:
+
+```json
+{
+  "gateway": "ok",
+  "vllm_reachable": false,
+  "vllm_base_url": "http://localhost:8000/v1",
+  "detail": "ConnectError: All connection attempts failed"
+}
+```
 
 ## Known limitations of this MVP (be upfront about these in review)
 
-- The context tool is fake. It proves the wiring, not domain knowledge.
+- The domain agents and the platform context tool return canned data. They
+  prove the wiring, not domain knowledge.
+- Routing is keyword based. On 28 phrasings it was not tuned on it got 18
+  right; the other 10 went to fewer domains than they should have, such as
+  "Did the vendor receive the funds?". Such a request still gets an answer,
+  without domain context.
+- The verifier checks that an answer repeats specifics from the context, not
+  that it is correct.
 - No authentication, rate limiting, or multi-tenancy — explicitly out of
   scope per Section 2.3 of the proposal for this phase.
 - No Redis-backed session/conversation state — single-turn only.
 - Tokens/sec in the simulator is an estimate, not read from vLLM's actual
   usage stats.
-- Only one failure mode has a demonstrated code path in this MVP (tool
-  timeout → fallback to inference-only). The proposal's Definition of
-  Done asks for three; the other two (GPU OOM handling, startup health
-  gating) are partially covered by the Compose health check but need a
-  deliberate test to demonstrate under load — see `NOTES.md`.
+- Tool and domain timeouts and an unreachable model are handled and tested.
+  GPU OOM and startup health gating from Section 7 still need a deliberate
+  test on real hardware — see `NOTES.md`.
 
 ## Where this goes next (Phase 2, not in this MVP)
 
 - Replace `fake_context_tool` with a real `nvidia-smi` read and a real
   FAISS + sentence-transformers retrieval tool.
-- Let the LangGraph supervisor choose between multiple tools per
-  request instead of always calling the one fake tool.
+- Connect the real domain agents as the other groups deliver them.
+- Replace keyword routing with embedding similarity, using the
+  sentence-transformers model already planned for retrieval.
+- Enforce `allowed_tools`.
 - Add Redis for session/conversation state.
 - Add Prometheus scraping of the metrics the gateway already times
   (`timings_ms`) plus GPU utilization samples.

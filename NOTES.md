@@ -9,9 +9,9 @@ alongside `README.md`, not instead of it.
 This is Phase 0 + a slice of Phase 1 from the proposal — the smallest
 thing that proves the full request path end to end:
 
-`HTTP request → gateway validates it → LangGraph agent runs a tool node
-→ folds that into a prompt → GPU-served model answers → response comes
-back with real latency numbers.`
+`HTTP request → gateway validates it → router picks the domains → domain
+agents and platform tool run in parallel → one prompt → model answers →
+verifier checks it → response comes back with latency numbers.`
 
 It is **not** the vertical slice (Phase 2) and should not be presented as
 such. The proposal itself draws this line — Phase 0's whole purpose is to
@@ -26,17 +26,24 @@ to building out every subsystem in parallel."
   iteration. Bump `VLLM_MODEL` in `.env` to the 7B checkpoint once you're
   on hardware that comfortably fits it and want the stronger
   instruction-following the proposal calls out.
-- **One fake tool, not zero.** A model-only call would not satisfy the
-  Definition of Done ("calls at least one tool"), and a real tool
-  (nvidia-smi / FAISS) is Phase 2 scope. The fake tool is written so its
-  *call signature* (`goal: str -> dict`) won't need to change when you
-  swap in the real one — only the body of `fake_context_tool` changes.
+- **Placeholder tools behind the real interface.** The four domain agents
+  belong to other groups and do not exist yet, and the real platform tool
+  (nvidia-smi / FAISS) is Phase 2 scope. Each placeholder has the signature
+  the real one will use, so connecting one means changing one function.
+- **Placeholder data says so.** Domain results carry `"placeholder": true`
+  into the prompt and the response, so canned numbers cannot pass for real
+  ones in a demo.
 - **Timeout + fallback is implemented, not just mentioned.** Section 7
   lists "tool call hangs" as a must-handle failure mode for this phase.
-  `agent/graph.py:tool_node` wraps the tool call in `asyncio.wait_for`
-  and the model node checks for `tool_error` and explicitly tells the
-  model it had no context, rather than silently guessing. This is one of
-  the two failure modes worth demonstrating live (see below).
+  `agent/graph.py:dispatch_node` gives every call its own timeout, and the
+  prompt tells the model which domains are missing so it does not guess.
+- **The router leans towards including a domain, and the verifier is strict
+  about using them.** An extra domain costs one parallel call; a missed one
+  costs the answer. The downside is that a domain routed by mistake will
+  probably be ignored by the model, which then costs a retry.
+- **A rejected answer is still returned.** After the last retry the caller
+  gets the answer with `verifier_passed: false` and the reasons, and decides
+  what to do with it.
 - **Approximate tokens/sec in the simulator.** vLLM's actual response
   includes real usage stats; this MVP estimates from word count instead
   to avoid coupling the simulator to a response field the gateway
@@ -51,13 +58,12 @@ to building out every subsystem in parallel."
 
 1. **Happy path.** Run `./scripts/smoke_test.sh` — shows vLLM answering
    directly, the gateway's health check, and a full agent invoke with
-   `tool_context` visibly present in the response (proves the tool
-   actually ran and its output reached the model).
-2. **Tool timeout fallback.** Temporarily set `TOOL_TIMEOUT_SECONDS=0` in
-   `.env` (or pass it as an env var) and re-run the smoke test — you'll
-   see `tool_error` populated and the model still answering, just without
-   tool context. This is the one failure mode from Section 7 that's
-   fully wired up in this MVP; call it out explicitly.
+   `platform_context` in the response. For the domain agents, send a goal
+   that touches two of them, such as "Did the truck driver pay?".
+2. **Timeout fallback.** Set `DOMAIN_TOOL_TIMEOUT_SECONDS=0` in `.env`,
+   restart the gateway and send the same goal — `domain_errors` lists both
+   domains and the model still answers. `TOOL_TIMEOUT_SECONDS=0` does the
+   same for the platform tool.
 3. **Concurrency numbers.** Run
    `python -m simulator.load_test --levels 1 5 10 20` live, or show a
    pre-run `simulator/results.csv`. This is the "measured, not estimated"
@@ -78,18 +84,22 @@ to building out every subsystem in parallel."
   (Section 3.3) includes a `stream` boolean; this MVP always requests
   non-streaming completions for simplicity. Wire up streaming when the
   gateway needs to forward partial tokens to a caller.
-- `allowed_tools` is accepted in the request schema but not enforced —
-  meaningless right now with only one tool, becomes real work once
-  Phase 2 adds a second tool.
+- `allowed_tools` is accepted in the request schema but not enforced. With
+  four domain agents it now has something to select between, so this should
+  be done before a caller relies on it.
+- Keyword routing misses phrasings that use none of its terms. See
+  `test_known_gaps` in `tests/test_router.py` for examples.
+- All testing so far used the fake model server. Whether a 3B model reliably
+  quotes the context, and so how often the retry fires, is not known until
+  this runs on a GPU. Check `retry_count` there first: each retry is a second
+  inference call and will show up in p95.
 
 ## Suggested order for extending this into Phase 2
 
 1. Swap `fake_context_tool` for a real `nvidia-smi` read (fast, no new
    dependencies — Python's `subprocess` is enough).
-2. Add the FAISS + sentence-transformers retrieval tool as a second node,
-   and let the graph route between the two based on `allowed_tools` /
-   goal content — this is where LangGraph's branching actually earns its
-   keep over the two-node MVP graph.
+2. Add the FAISS + sentence-transformers retrieval tool to the parallel
+   dispatch, and reuse the same embeddings to replace keyword routing.
 3. Wire vLLM's real `usage.total_tokens` through the gateway response so
    the simulator's tokens/sec stops being an estimate.
 4. Add the GPU-OOM stress test called out above before claiming that
