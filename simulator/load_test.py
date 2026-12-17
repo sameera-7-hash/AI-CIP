@@ -40,6 +40,10 @@ async def _one_request(client: httpx.AsyncClient, url: str, goal: str) -> dict:
         resp = await client.post(url, json={"goal": goal}, timeout=60.0)
         resp.raise_for_status()
         data = resp.json()
+        # The gateway answers 200 even when the model is down, with the reason
+        # in model_error. That is a failed request, not a fast one.
+        if data.get("model_error"):
+            raise RuntimeError(data["model_error"])
         answer = data.get("answer") or ""
         # Rough token estimate (words * 1.3) purely for a throughput signal
         # in the MVP. Replace with real usage.total_tokens from the vLLM
